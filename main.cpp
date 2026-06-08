@@ -32,7 +32,7 @@
  *
  * ── Display layout ───────────────────────────────────────────────
  *  ┌──────────────────────────────────────────────────────────────┐
- *  │  47.3 Hz      Vpp 3.21V                      4.0ms/div      │ ← 28 px status
+ *  │  47.3 Hz      Vpp 3.21V                       16ms/div      │ ← 28 px status
  *  ├──────────────────────────────────────────────────────────────┤
  *  │                                                              │
  *  │                   waveform  (180 px tall)                    │
@@ -71,6 +71,13 @@ constexpr int   TRIG_HYSTERESIS  = 60;
 int             trigLevel        = 2048;   // set to measured zero in setup(); adjustable via touch
 
 constexpr float DIVIDER_RATIO    = 4.0f;   // 3-resistor front-end: R1=20k, Rup=10k(3V3), Rdn=20k(GND) → ÷4, centered at 1.65V
+
+// ── Vertical gain: round volts-per-division (generator-referenced) ──
+// Each waveform grid row spans one V/div. The trace is scaled so a division
+// equals a round voltage; cycle with the GAIN-/GAIN+ buttons.
+constexpr float V_PER_DIV[]  = { 0.2f, 0.5f, 1.0f, 2.0f };
+constexpr int   N_VDIV       = sizeof(V_PER_DIV) / sizeof(V_PER_DIV[0]);
+constexpr int   VDIV_DEFAULT = 2;   // → 1.0 V/div
 
 // ── ADC calibration / auto-zero ──────────────────────────────────
 // zeroCode  : the raw ADC code that corresponds to GEN = 0 V (≈ mid-scale,
@@ -138,8 +145,8 @@ volatile bool     frameReady  = false;
 SemaphoreHandle_t swapMutex;
 
 // Runtime display parameters (touch-adjustable)
-int   dispSamples = DISP_LEN;   // 80 / 160 / 320 / 640
-float yScale      = 1.0f;       // 0.5 / 1.0 / 2.0 / 4.0
+int   dispSamples = 1280;       // 80…1280; default 1280 → 16 ms/div (1280/10000*1000/8)
+int   vDivIdx     = VDIV_DEFAULT;  // index into V_PER_DIV (GAIN-/GAIN+)
 bool  statusDirty = false;      // force status + button redraw on next frame
 
 // ─────────────────────────────────────────────────────────────────
@@ -253,11 +260,18 @@ float measureFreq(const uint16_t* buf, int start) {
 //  area so the trace swings symmetrically above/below mid-screen,
 //  regardless of where the measured zero falls on the ADC scale.
 // ─────────────────────────────────────────────────────────────────
+// Pixels per ADC code at the current V/div. One grid row (WAVE_H/GRID_ROWS px)
+// represents V_PER_DIV[vDivIdx] generator-volts, converted to codes via the
+// nominal 3.3 V / 4095 ADC scale and the ÷DIVIDER_RATIO front-end.
+inline float pxPerCode() {
+    const float codesPerDiv = V_PER_DIV[vDivIdx] * 4095.0f / (DIVIDER_RATIO * 3.3f);
+    return (static_cast<float>(WAVE_H) / GRID_ROWS) / codesPerDiv;
+}
+
 inline int adcToY(uint16_t v) {
-    constexpr float PX_PER_CODE = static_cast<float>(WAVE_H) / 4095.0f;  // unity-scale px/code
     const float yCentre = (WAVE_H - 1) / 2.0f;                          // 0 V → mid-screen
     const float dy      = (static_cast<float>(v) - static_cast<float>(zeroCode))
-                          * yScale * PX_PER_CODE;
+                          * pxPerCode();
     return static_cast<int>(constrain(yCentre - dy, 0.0f, static_cast<float>(WAVE_H - 1)));
 }
 
@@ -315,9 +329,10 @@ void drawStatus(float freqHz, float vpp) {
     snprintf(tmp, sizeof(tmp), "%.2fVpp", vpp);
     tft.drawString(tmp, 120, y);
 
-    // Col 3 — V/div  (full ADC range × divider, spread over GRID_ROWS, then scaled by yZoom)
-    const float vDiv = (3.3f * DIVIDER_RATIO) / (static_cast<float>(GRID_ROWS) * yScale);
-    snprintf(tmp, sizeof(tmp), "%.2fV/div", vDiv);
+    // Col 3 — V/div  (round volts per grid row; selected by GAIN-/GAIN+)
+    const float vDiv = V_PER_DIV[vDivIdx];
+    if (vDiv >= 1.0f) snprintf(tmp, sizeof(tmp), "%.0fV/div", vDiv);
+    else              snprintf(tmp, sizeof(tmp), "%.0fmV/div", vDiv * 1000.0f);
     tft.drawString(tmp, 200, y);
 
     // Col 4 — time/div
@@ -381,7 +396,7 @@ void handleTouch() {
     if (sx < 25 && sy >= WAVE_Y && sy < BTN_Y) {
         const float sy_wave = static_cast<float>(sy - WAVE_Y);
         const float yCentre = (WAVE_H - 1) / 2.0f;
-        const float dCode   = (yCentre - sy_wave) * 4095.0f / (yScale * WAVE_H);
+        const float dCode   = (yCentre - sy_wave) / pxPerCode();
         trigLevel = constrain(static_cast<int>(zeroCode + dCode), 0, 4095);
         return;
     }
@@ -391,8 +406,8 @@ void handleTouch() {
     switch (sx / (SCR_W / 4)) {
         case 0:  if (dispSamples < BUF_LEN / 2) dispSamples *= 2;  break;  // TIME-
         case 1:  if (dispSamples > 80)      dispSamples /= 2;    break;  // TIME+
-        case 2:  if (yScale > 0.5f)         yScale      /= 2.0f; break;  // GAIN-
-        case 3:  if (yScale < 4.0f)         yScale      *= 2.0f; break;  // GAIN+
+        case 2:  if (vDivIdx < N_VDIV - 1) vDivIdx++; break;  // GAIN- (coarser, larger V/div)
+        case 3:  if (vDivIdx > 0)          vDivIdx--; break;  // GAIN+ (finer, smaller V/div)
     }
     statusDirty = true;
 }
