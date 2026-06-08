@@ -1,0 +1,13 @@
+# PlatformIO build directories and metadata
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# IDE
+.vscode/
+.idea/
+.cache/
+
+# OS
+.DS_Store
+Thumbs.db
